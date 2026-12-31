@@ -22,6 +22,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
@@ -428,6 +429,16 @@ namespace llmbridge::detail
 #endif
     }
 
+    // epoll_wait counts in milliseconds, so a leg is sent up to one late, never early.
+    int EpollIo::wait_ms() const noexcept
+    {
+        const int64_t due = _e.legs_due_ns();
+        if (due == INT64_MAX) return kPollTickMs;
+        const int64_t left = due - now_ns();
+        if (left <= 0) return 0;
+        return static_cast<int>(std::min<int64_t>(kPollTickMs, (left + 999'999) / 1'000'000));
+    }
+
     int EpollIo::run()
     {
         if (_epfd < 0)
@@ -442,7 +453,7 @@ namespace llmbridge::detail
         while (!_e._stop)
         {
             // A tick, so request_stop() is observed promptly.
-            const int n = ::epoll_wait(_epfd, events, kMaxEvents, kPollTickMs);
+            const int n = ::epoll_wait(_epfd, events, kMaxEvents, wait_ms());
             if (n < 0)
             {
                 if (errno == EINTR) continue;
@@ -476,6 +487,7 @@ namespace llmbridge::detail
                     if (writable && !cl->doomed) on_client_writable(cl);
                 }
             }
+            _e.release_due_legs();
             _e.sweep_idle();
             if (_e._accept_resume_ns && now_ns() >= _e._accept_resume_ns) resume_accept();
             _e._doomed->clear([this](ConnBase* d) { _e.free_conn(d); });

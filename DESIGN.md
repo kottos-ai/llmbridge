@@ -724,14 +724,17 @@ its 30 s default was chosen when there was one pool.
 ### Several venues at once (`Decision::hedge`)
 
 A decision may also name up to three more venues, each a `HedgeLeg` with its own venue,
-overrides and key header, and the request goes to all of them at once. The gateway decides
+overrides and key header, and the request goes to all of them, at once or each after the
+delay its leg names (`delay_ns`). The gateway decides
 nothing here: which venues, and whether to hedge at all, is the policy's, as every choice
 of venue is. What it guarantees is the mechanism. Each leg is rebuilt for its own venue
 with its own key and no other, which is why every leg, the decision included, must name a
 `credential_header`. The body is held to its last byte, so every leg gets all of it. The
 first leg with an answer serves the client: a stream's first token, never its head, or a
-whole 2xx reply. Every leg still waiting is then reset, never pooled. A failure waits for
-the others, and only the last leg to fail answers the client. Each leg leaves its own sink
+whole 2xx reply. Every leg still waiting on its venue is then reset, never pooled, and one
+whose delay has not run is never sent. A failure waits for the others, and only the last
+leg to fail answers the client; a leg still held by its delay when every leg sent has
+failed goes at once. Each leg leaves its own sink
 record, grouped by `hedge_group`, because each was a real request a venue may bill.
 GATEWAY-INTERNALS.md 13.
 

@@ -287,7 +287,8 @@ namespace llmbridge::detail
                << " override_redone=" << _stats.streamed_override_redone << "\n";
         if (_stats.hedged_requests > 0)
             os << "hedged_requests=" << _stats.hedged_requests << " hedge_legs=" << _stats.hedge_legs
-               << " hedge_legs_cut=" << _stats.hedge_legs_cut << "\n";
+               << " hedge_legs_cut=" << _stats.hedge_legs_cut
+               << " hedge_legs_unsent=" << _stats.hedge_legs_unsent << "\n";
         std::fputs(os.str().c_str(), out);
     }
 

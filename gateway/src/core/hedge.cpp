@@ -6,8 +6,8 @@
 //     http://www.apache.org/licenses/LICENSE-2.0
 
 // A hedged request (GATEWAY-INTERNALS.md 13): each leg is a request of its own on a client
-// connection with no socket, run by the same lifecycle as any other, and cut once the
-// decision's own leg has its answer.
+// connection with no socket, run by the same lifecycle as any other, sent at once or after
+// its delay, and cut once another leg has won.
 
 #include "engine.hpp"
 
@@ -49,11 +49,14 @@ namespace llmbridge::detail
                 bad = "policy hedge leg model unusable in a path";
             else if (!l.anthropic_beta.empty() && !beta_token_ok(l.anthropic_beta))
                 bad = "policy hedge leg anthropic_beta unusable";
+            else if (l.delay_ns < 0 || l.delay_ns > kMaxHedgeDelayNs)
+                bad = "policy hedge leg delay out of range";
             else if (!k.model.set(l.model) || !k.tier.set(l.service_tier) || !k.speed.set(l.speed) ||
                      !k.geo.set(l.inference_geo))
                 bad = "policy hedge leg override longer than the gateway holds";
             k.beta.set(l.anthropic_beta);
             k.key.set(l.credential_header);
+            k.delay_ns = l.delay_ns;
         }
         if (bad) return error_respond(c, 500, bad), false;
         f.hedge_n = d.hedge_legs;
@@ -90,6 +93,16 @@ namespace llmbridge::detail
             f.geo_override = l.geo;
             f.beta_override = l.beta;
             f.key_header = l.key;
+            // Made and linked like the rest, so no leg sent is taken for the last standing,
+            // and sent by release_due_legs: nothing of it is in flight until then.
+            if (l.delay_ns > 0)
+            {
+                f.hedge_made_ns = s->ts_client_activity;
+                f.hedge_due_ns = f.hedge_made_ns + l.delay_ns;
+                f.phase = Phase::Idle;
+                _waiting_legs.emplace_back();
+                sift_leg(_waiting_legs.size() - 1, {f.hedge_due_ns, s});
+            }
         }
         _clients->add(s);
         ++_stats.hedge_legs;
@@ -125,9 +138,54 @@ namespace llmbridge::detail
         c->hedge_open = true;
         c->ever_framed = true;
         c->ts_client_activity = now_ns();
-        for (ClientConn* s : legs)
-            if (s && !s->doomed) dispatch(s); // doomed: the race was settled while sending
+        for (ClientConn* s : legs) // doomed: the race was settled while sending; due: it waits
+            if (s && !s->doomed && !s->req.f.hedge_due_ns) dispatch(s);
         return true;
+    }
+
+    // `e` goes into the heap from the hole at `i`: up while its parent is due later, else
+    // down while a child is due sooner. Each entry moved is told its new place.
+    void Engine::sift_leg(size_t i, WaitingLeg e) noexcept
+    {
+        std::vector<WaitingLeg>& h = _waiting_legs;
+        const auto seat = [&h](size_t at, WaitingLeg w) {
+            h[at] = w;
+            w.leg->req.f.hedge_at = static_cast<uint32_t>(at);
+        };
+        for (; i > 0 && e.due_ns < h[(i - 1) / 2].due_ns; i = (i - 1) / 2) seat(i, h[(i - 1) / 2]);
+        for (size_t c = 2 * i + 1; c < h.size(); i = c, c = 2 * i + 1)
+        {
+            if (c + 1 < h.size() && h[c + 1].due_ns < h[c].due_ns) ++c;
+            if (e.due_ns <= h[c].due_ns) break;
+            seat(i, h[c]);
+        }
+        seat(i, e);
+    }
+
+    void Engine::unpark_leg(ClientConn* s) noexcept
+    {
+        const size_t i = s->req.f.hedge_at;
+        s->req.f.hedge_due_ns = 0;
+        const WaitingLeg last = _waiting_legs.back();
+        _waiting_legs.pop_back();
+        if (i < _waiting_legs.size()) sift_leg(i, last);
+    }
+
+    // A leg due is sent as any request is. Its dispatch can settle a hedge and take other
+    // legs out of the heap, so the front is read afresh for each one sent.
+    void Engine::release_due_legs() noexcept
+    {
+        if (_waiting_legs.empty()) return;
+        const int64_t now = now_ns();
+        while (legs_due_ns() <= now)
+        {
+            ClientConn* s = _waiting_legs.front().leg;
+            s->req.f.hedge_wait_ns = now - s->req.f.hedge_made_ns;
+            unpark_leg(s);
+            LB_DEBUG(ReqId{s->req.f.req_seq}, " hedge leg ", static_cast<int64_t>(s->req.f.hedge_leg),
+                     " sent after_ns=", s->req.f.hedge_wait_ns);
+            dispatch(s);
+        }
     }
 
     // Leg `s` has won: its request, its venue and what it staged become the client's, and
@@ -184,6 +242,12 @@ namespace llmbridge::detail
 
     void Engine::cut_leg(ClientConn* s) noexcept
     {
+        // Still waiting: no venue heard of it, so there is nothing to reset or record.
+        if (s->req.f.hedge_due_ns)
+        {
+            ++_stats.hedge_legs_unsent;
+            return _ops->close(*s);
+        }
         s->req.f.hedge_cut = true;
         ++_stats.hedge_legs_cut;
         LB_DEBUG(ReqId{s->req.f.req_seq}, " hedge leg cut on venue ", static_cast<int64_t>(s->upstream_slot));
@@ -202,8 +266,21 @@ namespace llmbridge::detail
         ClientConn* c = s->hedge_of;
         if (ConnBase* u = forget(s)) _shadow_io.inner->close(*u);
         if (!c || !c->hedge_open) return;
-        for (const ClientConn* l : c->hedge_legs)
-            if (l) return;
+        ClientConn* next = nullptr; // the leg waiting that is due first
+        for (ClientConn* l : c->hedge_legs)
+        {
+            if (!l) continue;
+            if (!l->req.f.hedge_due_ns) return; // a leg sent is still live
+            if (!next || l->req.f.hedge_due_ns < next->req.f.hedge_due_ns) next = l;
+        }
+        // Every leg sent has ended and one still waits: it has nothing to wait for, and goes
+        // at the loop's next turn (release_due_legs), never from inside this close.
+        if (next)
+        {
+            next->req.f.hedge_due_ns = next->req.f.hedge_made_ns;
+            sift_leg(next->req.f.hedge_at, {next->req.f.hedge_due_ns, next});
+            return;
+        }
         // The last leg gone with nothing to show the client: the gateway's 502, and no record
         // of it, since every leg left its own.
         c->hedge_open = false;

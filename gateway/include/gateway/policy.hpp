@@ -119,6 +119,7 @@ namespace llmbridge
 
     /// At most this many venues besides the decision's own hear a hedged request.
     inline constexpr size_t kMaxHedgeLegs = 3;
+    inline constexpr int64_t kMaxHedgeDelayNs = 60LL * 1'000'000'000; ///< HedgeLeg::delay_ns at most
 
     /// One more venue a hedged request goes to (Decision::hedge), each field as Decision's
     /// own and copied like them: GATEWAY-INTERNALS.md 13.
@@ -133,6 +134,9 @@ namespace llmbridge
         /// Required, key_header_ok: a client's own key sent to several venues would reach
         /// companies it was never meant for.
         std::string_view credential_header{};
+        /// Sent this long after the hedge is dispatched: 0, at once, to kMaxHedgeDelayNs, else a
+        /// 500. Never sent if another leg wins first; at once if every leg sent has ended.
+        int64_t delay_ns = 0;
     };
 
     struct Decision
@@ -188,11 +192,11 @@ namespace llmbridge
         std::string_view substitute_model{};
         std::string_view substitute_for{};
 
-        /// A hedge: the request also goes, at once, to each of `hedge_legs` more venues (at
-        /// most kMaxHedgeLegs), each leg, the decision's own included, its own request with
-        /// its own record. The body is held to its last byte first, as with `hold`. The first
-        /// leg to show a token, or a whole 2xx reply when not streamed, serves the client and
-        /// the others are reset unanswered; with no success, the last leg to fail answers it.
+        /// A hedge: the request also goes to each of `hedge_legs` more venues (at most
+        /// kMaxHedgeLegs), at once or after its delay_ns, each leg, the decision's own included,
+        /// its own request with its own record. The body is held to its last byte first, as
+        /// with `hold`. The first leg to show a token, or a whole 2xx reply when not streamed,
+        /// serves the client and the others are reset; with no success, the last to fail does.
         /// The decision names a credential_header too, and makes no substitution, or the
         /// request is a 500. Valid until decide() returns; the gateway copies the legs.
         const HedgeLeg* hedge = nullptr;

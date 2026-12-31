@@ -234,8 +234,22 @@ namespace llmbridge::detail
 
         // Hedges (core/hedge.cpp): GATEWAY-INTERNALS.md 13.
         bool apply_hedge(ClientConn* c, const Decision& d) noexcept; // false: refused, replied
-        bool spawn_hedge(ClientConn* c) noexcept;  // a leg per venue named, sent now; false: refused, replied
+        bool spawn_hedge(ClientConn* c) noexcept;  // a leg per venue named, sent now or parked; false: refused, replied
         [[nodiscard]] ClientConn* new_leg(ClientConn* c, uint8_t i) noexcept; // made and linked, not sent
+        /// A leg waiting out its delay, with its deadline beside it so a sift reads no leg.
+        struct WaitingLeg
+        {
+            int64_t due_ns = 0;
+            ClientConn* leg = nullptr;
+        };
+        void sift_leg(size_t i, WaitingLeg e) noexcept; // seat `e` from the hole at `i`, up or down
+        void unpark_leg(ClientConn* s) noexcept;   // a waiting leg leaves the heap: sent, or closed
+        void release_due_legs() noexcept;          // every backend, between events: send the legs due
+        /// The first deadline among the waiting legs, which the loop wakes at; INT64_MAX with none.
+        [[nodiscard]] int64_t legs_due_ns() const noexcept
+        {
+            return _waiting_legs.empty() ? INT64_MAX : _waiting_legs.front().due_ns;
+        }
         ClientConn* adopt_leg(ClientConn* s) noexcept; // `s` won: the client it serves, now holding it
         [[nodiscard]] static bool leg_alone(const ClientConn* s) noexcept; // no other leg is still live
         void settle_hedge(ClientConn* c) noexcept; // the race is over: cut every leg still live
@@ -244,6 +258,10 @@ namespace llmbridge::detail
         void close_shadow(ClientConn* s) noexcept; // a leg is over, recorded if it was not
         void bury_shadows() noexcept;              // free the legs closed since the last call
         ShadowIo _shadow_io{*this};
+        /// Legs waiting out HedgeLeg::delay_ns: a binary min-heap by deadline, each leg
+        /// knowing its place in it (ReqState::hedge_at). Most waiting legs end closed, their
+        /// hedge won by another, and so leave from anywhere in it, with no search.
+        std::vector<WaitingLeg> _waiting_legs;
         /// Closed legs, freed at the next bury_shadows(): a caller up the stack may still
         /// hold one, and no backend event ever reaches one to free it.
         std::vector<ClientConn*> _dead_shadows;

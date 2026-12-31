@@ -209,6 +209,7 @@ namespace llmbridge::detail
         r.hedge_leg = c->req.f.hedge_leg;
         r.hedge_won = c->req.f.hedge_won;
         r.hedge_cut = c->req.f.hedge_cut;
+        r.hedge_wait_ns = c->req.f.hedge_wait_ns;
         return r;
     }
 

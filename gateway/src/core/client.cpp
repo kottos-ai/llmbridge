@@ -272,7 +272,8 @@ namespace llmbridge::detail
             const HedgeLegCopy& k = f.hedge[i];
             legs[i] = HedgeLeg{.upstream_index = k.venue, .model = k.model.view(), .service_tier = k.tier.view(),
                                .speed = k.speed.view(), .inference_geo = k.geo.view(),
-                               .anthropic_beta = k.beta.view(), .credential_header = k.key.view()};
+                               .anthropic_beta = k.beta.view(), .credential_header = k.key.view(),
+                               .delay_ns = k.delay_ns};
         }
         Decision d{};
         d.hedge = f.hedge_n ? legs : nullptr;
@@ -632,6 +633,7 @@ namespace llmbridge::detail
         c->doomed = true;
         if (c->shadow)
         {
+            if (c->req.f.hedge_due_ns) unpark_leg(c);
             if (ClientConn* p = c->hedge_of)
                 for (ClientConn*& l : p->hedge_legs)
                     if (l == c) l = nullptr;

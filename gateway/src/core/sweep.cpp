@@ -73,8 +73,9 @@ namespace llmbridge::detail
             const bool busy = c->up != nullptr || c->req.f.streaming || c->req.f.body_parked || c->hedge_open;
             in_flight += busy;
             // A client waiting on its hedge has no venue of its own: each leg keeps its own
-            // deadlines, and the last to go answers the client.
-            if (!c->hedge_open) sweep_client(c, now, busy);
+            // deadlines, and the last to go answers the client. A leg waiting out its delay
+            // has nothing in flight to time out, and is no idle client.
+            if (!c->hedge_open && !c->req.f.hedge_due_ns) sweep_client(c, now, busy);
         }
 
         if (beat)

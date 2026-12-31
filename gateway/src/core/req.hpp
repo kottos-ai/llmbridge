@@ -99,6 +99,7 @@ namespace llmbridge
         FixedStr<32> tier, speed, geo;
         FixedStr<kMaxBetaToken> beta;
         FixedStr<kMaxKeyHeaderName> key;
+        int64_t delay_ns = 0;
     };
 
     /// Everything a request owns that is trivially copyable. Never assigned field by
@@ -266,8 +267,14 @@ namespace llmbridge
         /// the client request's seq (which may be 0, so never the mark of a hedge), the leg,
         /// and whether it served the client or was cut. `error_owed`: a leg failed, counted in
         /// `errors` only if it reaches the client. `sunk`: this request's record has gone, or
-        /// is not to go, to the sink.
+        /// is not to go, to the sink. A leg with a delay waits from `hedge_made_ns` until
+        /// `hedge_due_ns`, nonzero while it waits, at `hedge_at` in the engine's heap of
+        /// waiting legs, and `hedge_wait_ns` is how long it did.
         HedgeLegCopy hedge[kMaxHedgeLegs];
+        int64_t hedge_made_ns = 0;
+        int64_t hedge_due_ns = 0;
+        int64_t hedge_wait_ns = 0;
+        uint32_t hedge_at = 0;
         uint64_t hedge_group = 0;
         uint8_t hedge_n = 0;
         uint8_t hedge_leg = 0;

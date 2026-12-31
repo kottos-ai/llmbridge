@@ -22,6 +22,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
@@ -33,7 +34,8 @@ namespace llmbridge::detail
     {
         // user_data: the connection, the op in the low three bits and the kind in the
         // fourth (ConnBase is aligned to 16), so a completion reaches a typed handler.
-        enum UOp : uint64_t { UAccept = 0, URecv = 1, USend = 2, UConnect = 3, UTimer = 4, UCancel = 5 };
+        enum UOp : uint64_t { UAccept = 0, URecv = 1, USend = 2, UConnect = 3, UTimer = 4, UCancel = 5, UWake = 6 };
+        constexpr unsigned kWakeGenShift = 4; // past the op and the kind bit
         constexpr uint64_t kOpMask = 7;
         constexpr uint64_t kUpstreamBit = 8;
         static_assert(alignof(ConnBase) >= 16);
@@ -117,6 +119,26 @@ namespace llmbridge::detail
         s->len = 1;
         s->user_data = UTimer;
         return true;
+    }
+
+    // The wait ends when the first waiting hedge leg is due, and run() sends it. One is armed
+    // at most per turn of the loop and submitted before the next, so they share a timespec.
+    // A leg due sooner arms another, and the one it replaces fires later, stale by its
+    // generation. A full SQ is retried at the loop's next turn.
+    void UringIo::arm_wake() noexcept
+    {
+        const int64_t due = _e.legs_due_ns();
+        if (due >= _wake_due_ns) return;
+        io_uring_sqe* s = nullptr;
+        if (!next_sqe(&s)) return;
+        const int64_t left = std::max<int64_t>(due - now_ns(), 0);
+        _wake_ts.tv_sec = left / 1'000'000'000;
+        _wake_ts.tv_nsec = left % 1'000'000'000;
+        s->opcode = IORING_OP_TIMEOUT;
+        s->addr = reinterpret_cast<uint64_t>(&_wake_ts);
+        s->len = 1;
+        s->user_data = UWake | (++_wake_gen << kWakeGenShift);
+        _wake_due_ns = due;
     }
 
     // Full even after a flush: this pair cannot progress, so both legs end together.
@@ -320,6 +342,11 @@ namespace llmbridge::detail
             return;
         }
         if (op == UCancel) return;
+        if (op == UWake)
+        {
+            if (user_data >> kWakeGenShift == _wake_gen) _wake_due_ns = INT64_MAX; // none armed now
+            return;
+        }
         if (op == UAccept) return on_accept(res, flags);
 
         ConnBase* c = ud_conn(user_data);
@@ -550,6 +577,8 @@ namespace llmbridge::detail
                 break;
             }
             reap();
+            _e.release_due_legs();
+            arm_wake();
             // A lost timer disables every timeout and the accept backoff.
             if (_timer_lost && submit_timer()) _timer_lost = false;
         }

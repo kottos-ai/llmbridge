@@ -42,6 +42,7 @@ namespace llmbridge::detail
         [[nodiscard]] bool submit_accept() noexcept;
         void pause_accept(const char* why) noexcept;
         [[nodiscard]] bool submit_timer() noexcept;
+        void arm_wake() noexcept; // a timeout for the first waiting hedge leg, if none fires sooner
         void drop_sq_full(ConnBase* c) noexcept;
         bool arm_recv(ConnBase* c) noexcept;
         [[nodiscard]] bool cancel_recv(ConnBase* c) noexcept;
@@ -73,6 +74,11 @@ namespace llmbridge::detail
         net::uring::Ring _ring;
         net::uring::BufRing _bufring;
         struct __kernel_timespec _ts{};
+        /// The timeout that ends the wait when a hedge leg is due: when it fires (INT64_MAX
+        /// with none armed), and which one is current, since an earlier leg arms another.
+        struct __kernel_timespec _wake_ts{};
+        int64_t _wake_due_ns = INT64_MAX;
+        uint64_t _wake_gen = 0;
         bool _ready = false;
         bool _timer_lost = false; ///< a re-arm found the SQ full; the loop retries it
         bool _draining = false;   ///< after stop: completions only release

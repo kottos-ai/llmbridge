@@ -88,10 +88,12 @@ namespace llmbridge
         uint64_t streamed_override_redone = 0;
         uint64_t upstream_unresolved = 0; // acquires refused: the venue's name had no address yet
         uint64_t upstream_local_failures = 0; // connects this host could not make, answered 503
-        /// Decision::hedge: requests hedged, legs sent (the decision's own included), and legs
-        /// reset unanswered. Only the leg a client got counts in `requests` or `errors`.
+        /// Decision::hedge: requests hedged, legs made (the decision's own included), legs
+        /// reset unanswered, and legs that waited out a delay and were never sent. Only the
+        /// leg a client got counts in `requests` or `errors`.
         uint64_t hedged_requests = 0;
         uint64_t hedge_legs = 0;
         uint64_t hedge_legs_cut = 0;
+        uint64_t hedge_legs_unsent = 0;
     };
 } // namespace llmbridge

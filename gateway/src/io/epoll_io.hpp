@@ -36,6 +36,7 @@ namespace llmbridge::detail
         void sync_interest(ConnBase* c) noexcept; // the one writer of the interest mask
         void arm_write(ConnBase* c) noexcept;
         void disarm_write(ConnBase* c) noexcept;
+        [[nodiscard]] int wait_ms() const noexcept; // a tick, or less: until a hedge leg is due
         void pause_accept() noexcept;
         void resume_accept() noexcept;
         void on_accept() noexcept;

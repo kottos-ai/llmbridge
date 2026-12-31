@@ -191,12 +191,15 @@ namespace llmbridge
         /// its own `seq`. `hedge_group` is the client request's seq on every one of them, read
         /// only when `hedged` (a seq may be 0), and `hedge_leg` 0 is the decision's own venue.
         /// `hedge_won`: the leg that served the client. `hedge_cut`: reset unanswered, with
-        /// `status` 0 and no token counts, because another leg won.
+        /// `status` 0 and no token counts, because another leg won. `hedge_wait_ns`: how long
+        /// the leg waited before it was sent, its HedgeLeg::delay_ns or less; a leg never sent
+        /// leaves no record.
         bool hedged = false;
         uint64_t hedge_group = 0;
         uint8_t hedge_leg = 0;
         bool hedge_won = false;
         bool hedge_cut = false;
+        int64_t hedge_wait_ns = 0;
     };
 
     /// Called on the loop thread once per completed request, streams included.

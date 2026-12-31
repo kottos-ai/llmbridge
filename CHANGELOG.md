@@ -8,6 +8,65 @@ pre-1.0 caveat: **the API is unstable until v1.0.0, so breaking changes may land
 minor (0.x) releases.** Breaking changes are always called out explicitly below.
 
 
+## [0.111.0]. 2026-12-30
+
+A hedge leg can wait before it is sent. `HedgeLeg::delay_ns` holds a leg back for that long
+after the hedge is dispatched, so a second venue is asked only when the first is slow. The
+default, 0, sends the leg at once: a policy that sets no delay behaves as before.
+GATEWAY-INTERNALS.md 13.
+
+### Added
+
+- **`HedgeLeg::delay_ns`**, from 0 to `kMaxHedgeDelayNs`, a minute. Anything else is a 500
+  with no venue contacted. A leg with a delay is made and linked with the others, so a leg
+  sent is never taken for the last one standing, and is dispatched when its delay has run.
+- **A leg still waiting when another wins is never sent.** No venue hears of it, nothing is
+  reset and it leaves no record; `Stats::hedge_legs_unsent` counts it. The same when the
+  client leaves first.
+- **A waiting leg goes at once when every leg sent has ended** without winning: a non-2xx
+  reply, a stream that ended with no token, a venue lost. It has nothing left to wait for,
+  and its answer is the client's.
+- **`RequestRecord::hedge_wait_ns`**: how long a leg waited before it was sent, which is
+  its delay, or less when it was brought forward. 0 on a leg sent at once.
+- **The loop wakes when a leg is due.** Its idle tick is 200 ms, which every timeout before
+  this one could live with. epoll now waits no longer than until the first waiting leg is
+  due, rounded up to a millisecond, and io_uring arms one timeout for it. Both send the
+  legs due between events (`Engine::release_due_legs`), where nothing holds a leg.
+- **The sweep leaves a waiting leg alone.** Nothing of it is in flight to time out, and a
+  client idle limit shorter than its delay must not close it as an idle client.
+- **The waiting legs are a min-heap by deadline**, each leg keeping its place in it. Most
+  waiting legs are never sent: their hedge is won first and they leave from anywhere in the
+  heap. Parking a leg, sending the one due and dropping any other each cost O(log n), and
+  the loop reads the first deadline off the front.
+
+### Changed
+
+- **`Stats::hedge_legs` is documented as legs made.** It was counted at a leg's making
+  already; with a delay, a leg made is not always a leg sent, and `hedge_legs_unsent` is
+  the difference.
+
+### Not done
+
+- A waiting leg's connection is not opened ahead of its deadline. It takes one from the
+  pool when it is sent, and a venue with none pooled costs that leg a connect.
+
+### Tests
+
+- `ProxyHedge.*`, on both backends: a waiting leg never sent once another leg wins, with
+  one record and no connection to its venue; a leg sent when its 210 ms delay has run and
+  not at the loop's next tick; a leg half a minute from its deadline sent at once when the
+  only leg sent fails, for a reply and for a stream that ends with no token; a client that
+  leaves, not followed by its waiting leg; three legs, the third due before the second;
+  ten hedges waiting at once with their delays in no order, five dropped from anywhere in
+  the heap and five sent each at its own delay, the soonest first; a client idle limit
+  shorter than a leg's delay, which leaves the leg to its deadline; and a negative delay and
+  one past the limit refused with no venue contacted.
+  Ten mutations each fail the tests that guard them: the delay ignored, a waiting leg not
+  brought forward, the loop not woken at the deadline on either backend, a waiting leg cut
+  like one sent, a closed waiting leg left in the heap, a delay out of range accepted, the
+  sweep closing a waiting leg as an idle client, and the heap unordered on the way up,
+  unordered on the way down, or not telling a moved leg its place.
+
 ## [0.110.0]. 2026-12-10
 
 A refused request's record keeps the tag its policy decision set, so a policy that

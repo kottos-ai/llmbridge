@@ -1090,8 +1090,9 @@ that repeats a key inside a nested object; spliced, as substituted (12d), that b
 ## 13. Hedged requests (`Decision::hedge`)
 
 A decision may name up to `kMaxHedgeLegs` more venues. The request goes to all of them and to
-the decision's own at once, each leg a request of its own: its own seq, venue, overrides,
-key and record. The first leg with an answer serves the client; the rest are reset.
+the decision's own, at once or each after its own delay, each leg a request of its own: its
+own seq, venue, overrides, key and record. The first leg with an answer serves the client;
+the rest are reset, or never sent.
 
 **A leg is a client connection with no socket.** `spawn_hedge` (`core/hedge.cpp`) makes a
 `ClientConn` per leg with `shadow` set, leg 0 the decision's own. `new_leg` copies the
@@ -1103,6 +1104,26 @@ leg is an ordinary request: its venue's translation, its overrides, `named_key` 
 key header and no other, the pool, the stale-connection retry, the sweep's timeouts,
 `on_reply` and `on_failure`. The cost is one copy of the request per leg, besides the send
 buffer every request is built into.
+
+**A leg that waits.** A leg with a `HedgeLeg::delay_ns` is made and linked with the rest,
+so a leg sent is never taken for the last one standing, and is not dispatched: its phase is
+`Idle`, and it is in `_waiting_legs`, a binary min-heap by deadline whose front is the first
+one due (`legs_due_ns`). An entry carries its deadline, so a sift reads no leg, and each leg
+keeps its place (`hedge_at`): most waiting legs end closed, from anywhere in the heap, and
+leave it with no search. `release_due_legs` sends the legs due, and each backend calls it
+between events, where nothing up the stack holds a leg. The loop's idle tick is 200 ms, so
+each backend also ends its wait at `legs_due_ns`: epoll shortens its timeout, rounded up to
+a millisecond, and
+io_uring arms one timeout (`arm_wake`), re-armed when an earlier leg appears, a stale one
+told apart by its generation. The leg takes its venue's connection from the pool then, or
+opens one: none is held for it while it waits. The sweep skips a waiting leg: nothing of it
+is in flight to time out, and it is no idle client.
+
+When a leg ends and the hedge is still open, `close_shadow` looks at what is left. A leg
+sent and still live: nothing changes. Only waiting legs: the one due first is made due now
+and goes at the loop's next turn, never from inside the close. A leg still waiting when the
+hedge settles is closed unsent: no venue heard of it, so nothing is reset and it leaves no
+record. `forget` takes any waiting leg out of the heap, whatever closed it.
 
 **The client waits.** The client sends no request of its own: its request leaves its `rbuf`
 (a pipelined one behind it stays), its phase is `Dispatched` with no venue, and
@@ -1141,7 +1162,7 @@ still waiting, `close_shadow` answers it with the gateway's 502 and records noth
 it: every leg left its own record.
 
 **A cut.** `cut_leg` marks the leg cut, resets its venue (`reset_venue`: `SO_LINGER` 0,
-never pooled), records it and closes it. A connection mid-request cannot be pooled, and a
+never pooled), records it and closes it; a leg still waiting is only closed. A connection mid-request cannot be pooled, and a
 reset is the only way HTTP/1.1 tells a venue to stop generating. The client closing while
 it waits cuts every leg (`forget`).
 
@@ -1150,11 +1171,12 @@ seq, which no leg carries, and `hedge_leg` 0 for the decision's own. The first r
 process frames has seq 0, so `hedged` marks a hedge and never a group of 0; failover is
 turned off by the same flag. `hedge_won` marks the leg the client got, success or the last
 failure; `hedge_cut` a cut one, with status 0 and no token counts, since a cut stream never
-reaches its usage. A leg that ends with no record, a stream cut short, is recorded by
-`close_shadow`.
+reaches its usage. `hedge_wait_ns` is how long the leg waited before it was sent: its
+delay, or less when it was brought forward. A leg that ends with no record, a stream cut
+short, is recorded by `close_shadow`; a leg never sent has none.
 
 **Refused, a 500 with no venue contacted.** More than `kMaxHedgeLegs` legs, or a count with
-no legs; a decision with no `credential_header`, since one client key would reach every
+no legs; a leg's delay below zero or over `kMaxHedgeDelayNs`; a decision with no `credential_header`, since one client key would reach every
 leg's venue; a substitution; a leg past the table (no leg falls back to venue 0); a leg
 with no usable key header, an override longer than the gateway holds, or a beta that is not
 a token. A leg to a SigV4 venue, which signs with a key pair and takes no named key, fails
@@ -1167,8 +1189,9 @@ refuses a body that reached dispatch incomplete with a 500; nothing reaches that
 **Never failed over.** `failover_target` offers no leg a retry: the policy hears each
 failure with `retryable` false, counts it, and its answer is ignored.
 
-**Counted.** `hedged_requests`, `hedge_legs` (every leg, the decision's own included) and
-`hedge_legs_cut`. Only the leg a client got counts in `requests` or `errors`: a leg's
+**Counted.** `hedged_requests`, `hedge_legs` (every leg made, the decision's own included),
+`hedge_legs_cut` and `hedge_legs_unsent` (legs closed while they waited). Only the leg a client got counts in `requests` or `errors`: a leg's
 failure is held as `error_owed` and counted if the leg is adopted.
 
-**Not done.** The body streamed to every leg as it arrives.
+**Not done.** The body streamed to every leg as it arrives. A waiting leg's connection
+opened ahead of its deadline: a venue with none pooled costs that leg a connect.

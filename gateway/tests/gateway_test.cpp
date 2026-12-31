@@ -5287,6 +5287,7 @@ class ProxyRoute : public ::testing::TestWithParam<llmbridge::IoBackend>
         if (sink) _gw->set_request_sink(sink, std::move(capture));
         if (connect_ns > 0) _gw->set_connect_ns(connect_ns); // before the loop thread
         if (_pool_cap > 0) _gw->set_pool_cap_for_test(_pool_cap);
+        if (_client_idle_ns > 0) _gw->set_client_idle_ns(_client_idle_ns);
         _port = _gw->bound_port();
         _th = std::thread([this] { _gw->run(); });
     }
@@ -5304,6 +5305,7 @@ class ProxyRoute : public ::testing::TestWithParam<llmbridge::IoBackend>
     uint16_t _port = 0;
     bool _shut = false;
     size_t _pool_cap = 0; // 0: the shipped kMaxIdleUpstreams; set before start()
+    int64_t _client_idle_ns = 0; // 0: the shipped kDefaultClientIdleNs; set before start()
 };
 
 // ── A venue address that answers nothing ─────────────────────────────────
@@ -13396,6 +13398,20 @@ TEST_P(ProxyHedge, AnUnusableHedgeReachesNoVenue)
                  hedged("x-kottos-key-a"),
                  std::vector<llmbridge::HedgeLeg>{{.upstream_index = 1, .anthropic_beta = "a,b", .credential_header = "x-kottos-key-b"}});
          }},
+        {"a leg with a negative delay",
+         [] {
+             return std::make_unique<HedgePolicy>(
+                 hedged("x-kottos-key-a"),
+                 std::vector<llmbridge::HedgeLeg>{{.upstream_index = 1, .credential_header = "x-kottos-key-b", .delay_ns = -1}});
+         }},
+        {"a leg with a delay past the limit",
+         [] {
+             return std::make_unique<HedgePolicy>(
+                 hedged("x-kottos-key-a"),
+                 std::vector<llmbridge::HedgeLeg>{{.upstream_index = 1,
+                                                   .credential_header = "x-kottos-key-b",
+                                                   .delay_ns = llmbridge::kMaxHedgeDelayNs + 1}});
+         }},
     };
     for (const auto& [what, make] : cases)
     {
@@ -13841,6 +13857,313 @@ TEST_P(ProxyHedge, ALegToASignedVenueFailsAloneAndReachesNothing)
     for (const auto& r : recs)
         EXPECT_EQ(r.r.status, r.r.hedge_leg == 0 ? 400 : 200) << "the signed leg is refused, and recorded";
     for (TestBackend* t : {&signed_venue, &b}) t->stop();
+}
+
+// ── A hedge leg sent after a delay (HedgeLeg::delay_ns) ──────────────────────────────
+//
+// A leg may wait before it is sent. One still waiting when another leg wins never reaches
+// its venue and leaves no record. One whose delay runs out is sent then, not at the loop's
+// next tick. One with nothing left to wait for, every leg sent having ended, goes at once.
+namespace
+{
+    constexpr int64_t kMsNs = 1'000'000;
+
+    std::vector<llmbridge::HedgeLeg> leg_b_after_ms(int64_t ms)
+    {
+        return {{.upstream_index = 1, .credential_header = "x-kottos-key-b", .delay_ns = ms * kMsNs}};
+    }
+
+    /// Hedges each request from venue 0 to venue 1 after the next delay in `ms`, which is
+    /// the decision's tag too, so a leg's record names the delay it was given.
+    class StaggeredHedgePolicy final : public llmbridge::Policy
+    {
+      public:
+        explicit StaggeredHedgePolicy(std::vector<int64_t> ms) : _ms(std::move(ms)) {}
+        llmbridge::Decision decide(const llmbridge::RequestFacts&) noexcept override
+        {
+            const int64_t ms = _ms[_next++ % _ms.size()];
+            _leg = {.upstream_index = 1, .credential_header = "x-kottos-key-b", .delay_ns = ms * kMsNs};
+            llmbridge::Decision d = hedged("x-kottos-key-a");
+            d.tag = static_cast<uint64_t>(ms);
+            d.hedge = &_leg;
+            d.hedge_legs = 1;
+            return d;
+        }
+
+      private:
+        std::vector<int64_t> _ms;
+        size_t _next = 0;
+        llmbridge::HedgeLeg _leg;
+    };
+} // namespace
+
+TEST_P(ProxyHedge, ALegStillWaitingWhenAnotherWinsIsNeverSent)
+{
+    TestBackend a, b;
+    a.set_response(http_ok(R"({"who":"alpha"})"));
+    b.set_response(http_ok(R"({"who":"bravo"})"));
+    for (TestBackend* t : {&a, &b}) t->start();
+    RecordingSink sink;
+    HedgePolicy pol(hedged("x-kottos-key-a"), leg_b_after_ms(300));
+    start({oai_venue(a.port()), oai_venue(b.port())}, &pol, &sink);
+    const std::string resp = exchange(openai_request_hdrs("hi", hedge_keys()));
+    std::this_thread::sleep_for(std::chrono::milliseconds(500)); // well past its delay
+    shutdown();
+    EXPECT_EQ(Client::status_of(resp), 200) << resp;
+    EXPECT_NE(resp.find("alpha"), std::string::npos) << resp;
+    EXPECT_EQ(b.accepted(), 0) << "the waiting leg reached its venue: " << b.last_request();
+    const auto recs = sink.records();
+    ASSERT_EQ(recs.size(), 1u) << "a leg never sent leaves no record";
+    EXPECT_TRUE(recs[0].r.hedged);
+    EXPECT_TRUE(recs[0].r.hedge_won);
+    EXPECT_EQ(recs[0].r.hedge_wait_ns, 0);
+    EXPECT_EQ(_gw->stats().hedge_legs, 2u);
+    EXPECT_EQ(_gw->stats().hedge_legs_unsent, 1u);
+    EXPECT_EQ(_gw->stats().hedge_legs_cut, 0u);
+    EXPECT_EQ(_gw->stats().requests, 1u);
+    for (TestBackend* t : {&a, &b}) t->stop();
+}
+
+// Sent when its delay has run and no sooner, six requests over. The loop's idle tick is
+// 200 ms: epoll would send a leg due at 210 ms nearer 400, and io_uring up to 200 late.
+TEST_P(ProxyHedge, ALegIsSentWhenItsDelayHasRun)
+{
+    constexpr int kRequests = 6;
+    TestBackend a, b;
+    a.set_stall(3);
+    b.set_response(http_ok(R"({"who":"bravo"})"));
+    for (TestBackend* t : {&a, &b}) t->start();
+    RecordingSink sink;
+    HedgePolicy pol(hedged("x-kottos-key-a"), leg_b_after_ms(210));
+    start({oai_venue(a.port()), oai_venue(b.port())}, &pol, &sink);
+    for (int i = 1; i <= kRequests; ++i)
+    {
+        SCOPED_TRACE(i);
+        Client cl;
+        ASSERT_TRUE(cl.connect(_port));
+        ASSERT_TRUE(cl.send(openai_request_hdrs("hi", hedge_keys())));
+        ASSERT_TRUE(within_2s([&] { return a.requests_seen() == i; }));
+        EXPECT_EQ(b.requests_seen(), i - 1) << "sent with the decision's own leg, not after its delay";
+        const std::string resp = cl.recv_response();
+        EXPECT_EQ(Client::status_of(resp), 200) << resp;
+        EXPECT_NE(resp.find("bravo"), std::string::npos) << resp;
+        EXPECT_TRUE(within_2s([&] { return a.closed_by_gateway() == i; })) << "the leg that lost was left open";
+    }
+    shutdown();
+    const auto recs = sink.records();
+    ASSERT_EQ(recs.size(), 2u * kRequests);
+    for (const auto& r : recs)
+    {
+        SCOPED_TRACE(int{r.r.hedge_leg});
+        EXPECT_EQ(r.r.hedge_won, r.r.hedge_leg == 1);
+        EXPECT_EQ(r.r.hedge_cut, r.r.hedge_leg == 0);
+        if (r.r.hedge_leg == 0)
+        {
+            EXPECT_EQ(r.r.hedge_wait_ns, 0);
+            continue;
+        }
+        EXPECT_GE(r.r.hedge_wait_ns, 210 * kMsNs) << "sent before its delay had run";
+        EXPECT_LT(r.r.hedge_wait_ns, 310 * kMsNs) << "sent at a tick of the loop, not when it was due";
+    }
+    EXPECT_EQ(_gw->stats().hedge_legs_unsent, 0u);
+    EXPECT_EQ(_gw->stats().hedge_legs_cut, static_cast<uint64_t>(kRequests));
+    for (TestBackend* t : {&a, &b}) t->stop();
+}
+
+// A waiting leg is no idle client: a client idle limit shorter than its delay leaves it to
+// its deadline, where it is sent and serves.
+TEST_P(ProxyHedge, TheIdleSweepLeavesAWaitingLegAlone)
+{
+    TestBackend a, b;
+    a.set_stall(3);
+    b.set_response(http_ok(R"({"who":"bravo"})"));
+    for (TestBackend* t : {&a, &b}) t->start();
+    RecordingSink sink;
+    HedgePolicy pol(hedged("x-kottos-key-a"), leg_b_after_ms(450));
+    _client_idle_ns = 100 * kMsNs;
+    start({oai_venue(a.port()), oai_venue(b.port())}, &pol, &sink);
+    const std::string resp = exchange(openai_request_hdrs("hi", hedge_keys()));
+    shutdown();
+    EXPECT_EQ(Client::status_of(resp), 200) << "the sweep closed the waiting leg: " << resp;
+    EXPECT_NE(resp.find("bravo"), std::string::npos) << resp;
+    EXPECT_EQ(_gw->stats().hedge_legs_unsent, 0u);
+    for (TestBackend* t : {&a, &b}) t->stop();
+}
+
+// Half a minute of delay, and the only leg sent fails at once: the waiting leg goes then,
+// and its answer is the client's.
+TEST_P(ProxyHedge, ALegWaitingGoesAtOnceWhenEveryLegSentHasFailed)
+{
+    TestBackend a, b;
+    a.set_response(raw_reply("HTTP/1.1 503 Service Unavailable", R"({"error":{"type":"alpha_down"}})"));
+    b.set_response(http_ok(R"({"who":"bravo"})"));
+    for (TestBackend* t : {&a, &b}) t->start();
+    RecordingSink sink;
+    HedgePolicy pol(hedged("x-kottos-key-a"), leg_b_after_ms(30'000));
+    start({oai_venue(a.port()), oai_venue(b.port())}, &pol, &sink);
+    const std::string resp = exchange(openai_request_hdrs("hi", hedge_keys()));
+    shutdown();
+    EXPECT_EQ(Client::status_of(resp), 200) << resp;
+    EXPECT_NE(resp.find("bravo"), std::string::npos) << resp;
+    EXPECT_EQ(_gw->stats().errors, 0u) << "the client got no failure";
+    const auto recs = sink.records();
+    ASSERT_EQ(recs.size(), 2u);
+    for (const auto& r : recs)
+    {
+        SCOPED_TRACE(int{r.r.hedge_leg});
+        EXPECT_EQ(r.r.status, r.r.hedge_leg == 0 ? 503 : 200);
+        EXPECT_EQ(r.r.hedge_won, r.r.hedge_leg == 1);
+        EXPECT_FALSE(r.r.hedge_cut);
+        if (r.r.hedge_leg == 1)
+        {
+            EXPECT_LT(r.r.hedge_wait_ns, 2'000 * kMsNs) << "it waited out its delay";
+        }
+    }
+    for (TestBackend* t : {&a, &b}) t->stop();
+}
+
+// The same for a stream that ends with no token: it has lost, and the waiting leg's stream
+// is the client's, head included.
+TEST_P(ProxyHedge, AStreamThatEndsWithNoTokenSendsTheWaitingLegAtOnce)
+{
+    TestBackend a, b;
+    a.set_response(sse_head("req-alpha") + sse_chunk_encode(sse_role() + "data: [DONE]\n\n", 4096));
+    b.set_response(sse_head("req-bravo") + sse_chunk_encode(sse_role() + sse_word("bravo"), 4096));
+    for (TestBackend* t : {&a, &b}) t->start();
+    HedgePolicy pol(hedged("x-kottos-key-a"), leg_b_after_ms(30'000));
+    start({oai_venue(a.port()), oai_venue(b.port())}, &pol);
+    Client cl;
+    ASSERT_TRUE(cl.connect(_port));
+    ASSERT_TRUE(cl.send(openai_stream_request_hdrs(hedge_keys())));
+    const std::string resp = cl.recv_stream();
+    cl.close();
+    shutdown();
+    EXPECT_NE(resp.find("bravo"), std::string::npos) << resp;
+    EXPECT_NE(resp.find("req-bravo"), std::string::npos) << "the head is the winner's: " << resp;
+    EXPECT_EQ(resp.find("req-alpha"), std::string::npos) << "the losing head reached the client: " << resp;
+    EXPECT_EQ(_gw->stats().hedge_legs_unsent, 0u);
+    for (TestBackend* t : {&a, &b}) t->stop();
+}
+
+// A client that leaves takes its waiting leg with it: the leg is not sent later.
+TEST_P(ProxyHedge, AClientThatLeavesIsNotFollowedByItsWaitingLeg)
+{
+    TestBackend a, b;
+    a.set_stall(3);
+    b.set_response(http_ok(R"({"who":"bravo"})"));
+    for (TestBackend* t : {&a, &b}) t->start();
+    RecordingSink sink;
+    HedgePolicy pol(hedged("x-kottos-key-a"), leg_b_after_ms(300));
+    start({oai_venue(a.port()), oai_venue(b.port())}, &pol, &sink);
+    Client cl;
+    ASSERT_TRUE(cl.connect(_port));
+    ASSERT_TRUE(cl.send(openai_request_hdrs("hi", hedge_keys())));
+    ASSERT_TRUE(within_2s([&] { return a.requests_seen() == 1; }));
+    cl.close();
+    EXPECT_TRUE(within_2s([&] { return a.closed_by_gateway() == 1; }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(500)); // well past its delay
+    shutdown();
+    EXPECT_EQ(b.accepted(), 0) << "the waiting leg was sent for a client already gone";
+    EXPECT_EQ(_gw->stats().hedge_legs_unsent, 1u);
+    EXPECT_EQ(_gw->stats().hedge_legs_cut, 1u);
+    const auto recs = sink.records();
+    ASSERT_EQ(recs.size(), 1u);
+    EXPECT_TRUE(recs[0].r.hedge_cut);
+    for (TestBackend* t : {&a, &b}) t->stop();
+}
+
+// Each leg keeps its own delay, whatever its place in the decision: the third is due
+// before the second and reaches its venue first, and the second's answer cuts both others.
+TEST_P(ProxyHedge, EachWaitingLegIsSentAtItsOwnDelay)
+{
+    TestBackend a, b, c;
+    a.set_stall(3);
+    b.set_response(http_ok(R"({"who":"bravo"})"));
+    c.set_stall(3);
+    for (TestBackend* t : {&a, &b, &c}) t->start();
+    RecordingSink sink;
+    HedgePolicy pol(hedged("x-kottos-key-a"),
+                    {{.upstream_index = 1, .credential_header = "x-kottos-key-b", .delay_ns = 300 * kMsNs},
+                     {.upstream_index = 2, .credential_header = "x-kottos-key-c", .delay_ns = 100 * kMsNs}});
+    start({oai_venue(a.port()), oai_venue(b.port()), oai_venue(c.port())}, &pol, &sink);
+    Client cl;
+    ASSERT_TRUE(cl.connect(_port));
+    ASSERT_TRUE(cl.send(openai_request_hdrs("hi", hedge_keys())));
+    ASSERT_TRUE(within_2s([&] { return c.requests_seen() == 1; }));
+    EXPECT_EQ(b.accepted(), 0) << "the later leg went with the earlier one";
+    const std::string resp = cl.recv_response();
+    EXPECT_TRUE(within_2s([&] { return a.closed_by_gateway() == 1 && c.closed_by_gateway() == 1; }));
+    cl.close();
+    shutdown();
+    EXPECT_EQ(Client::status_of(resp), 200) << resp;
+    EXPECT_NE(resp.find("bravo"), std::string::npos) << resp;
+    const auto recs = sink.records();
+    ASSERT_EQ(recs.size(), 3u);
+    for (const auto& r : recs)
+    {
+        SCOPED_TRACE(int{r.r.hedge_leg});
+        EXPECT_EQ(r.r.hedge_won, r.r.hedge_leg == 1);
+        EXPECT_EQ(r.r.hedge_cut, r.r.hedge_leg != 1);
+        const int64_t delay = r.r.hedge_leg == 0 ? 0 : r.r.hedge_leg == 1 ? 300 * kMsNs : 100 * kMsNs;
+        EXPECT_GE(r.r.hedge_wait_ns, delay);
+        if (r.r.hedge_leg == 2)
+        {
+            EXPECT_LT(r.r.hedge_wait_ns, 300 * kMsNs) << "it waited for the later leg";
+        }
+    }
+    EXPECT_EQ(_gw->stats().hedge_legs, 3u);
+    EXPECT_EQ(_gw->stats().hedge_legs_cut, 2u);
+    EXPECT_EQ(_gw->stats().hedge_legs_unsent, 0u);
+    for (TestBackend* t : {&a, &b, &c}) t->stop();
+}
+
+// Ten hedges wait at once, their delays in no order. Five clients leave, the first due and
+// the last due among them, so their legs come out from anywhere in the heap; the other five
+// legs are each sent at their own delay, the soonest first.
+TEST_P(ProxyHedge, ManyWaitingLegsEachGoAtTheirOwnDelay)
+{
+    const std::vector<int64_t> delays{700, 450, 600, 400, 650, 500, 550, 750, 420, 680};
+    TestBackend a, b;
+    a.set_stall(3);
+    b.set_response(http_ok(R"({"who":"bravo"})"));
+    for (TestBackend* t : {&a, &b}) t->start();
+    RecordingSink sink;
+    StaggeredHedgePolicy pol(delays);
+    start({oai_venue(a.port()), oai_venue(b.port())}, &pol, &sink);
+    std::vector<std::unique_ptr<Client>> cls;
+    for (size_t i = 0; i < delays.size(); ++i)
+    {
+        cls.push_back(std::make_unique<Client>());
+        ASSERT_TRUE(cls[i]->connect(_port));
+        ASSERT_TRUE(cls[i]->send(openai_request_hdrs("hi", hedge_keys())));
+        // One at a time, so the policy hands out the delays in this order.
+        ASSERT_TRUE(within_2s([&] { return a.requests_seen() == static_cast<int>(i) + 1; }));
+    }
+    for (size_t i = 1; i < cls.size(); i += 2) cls[i]->close();
+    for (size_t i = 0; i < cls.size(); i += 2)
+    {
+        const std::string resp = cls[i]->recv_response();
+        EXPECT_EQ(Client::status_of(resp), 200) << "client " << i << ": " << resp;
+        cls[i]->close();
+    }
+    EXPECT_TRUE(within_2s([&] { return a.closed_by_gateway() == static_cast<int>(delays.size()); }));
+    shutdown();
+    EXPECT_EQ(b.requests_seen(), 5) << "a leg was sent for a client that had left, or one was lost";
+    std::vector<int64_t> sent; // the delay of each leg sent, in the order they were
+    for (const auto& r : sink.records())
+    {
+        if (r.r.hedge_leg != 1) continue;
+        SCOPED_TRACE(r.r.tag);
+        const int64_t delay = static_cast<int64_t>(r.r.tag) * kMsNs;
+        EXPECT_TRUE(r.r.hedge_won);
+        EXPECT_GE(r.r.hedge_wait_ns, delay) << "sent before its delay had run";
+        EXPECT_LT(r.r.hedge_wait_ns, delay + 100 * kMsNs) << "sent late: another leg's deadline woke the loop";
+        sent.push_back(static_cast<int64_t>(r.r.tag));
+    }
+    EXPECT_EQ(sent, (std::vector<int64_t>{420, 550, 600, 650, 700}));
+    EXPECT_EQ(_gw->stats().hedge_legs_unsent, 5u);
+    EXPECT_EQ(_gw->stats().hedge_legs_cut, 10u);
+    for (TestBackend* t : {&a, &b}) t->stop();
 }
 
 // ── A note at the end of a stream (RequestSink::reply_note) ──────────────────────────
